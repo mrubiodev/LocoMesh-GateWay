@@ -154,6 +154,7 @@ public:
 
   // Último estado de vía conocido (nunca bloquea).
   virtual TrackState getTrackState() const = 0;
+  virtual bool confirmedTrackState(TrackState& out) const { (void)out; return false; }
 
   // Envía un cambio de velocidad/sentido para una locomotora. speedByte
   // usa el mismo formato que Z21 DB3 (bit7=sentido, bits0-6=velocidad) —

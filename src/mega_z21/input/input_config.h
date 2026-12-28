@@ -97,7 +97,9 @@
 // Pin 10 queda reservado a propósito para el CS de la SD del shield TFT
 // (ver AGENT.md, sección "Pantalla") cuando se implemente — no
 // asignarlo aquí a otra cosa aunque esté libre ahora mismo.
+#ifndef ENCODER_HARDWARE_PRESENT
 #define ENCODER_HARDWARE_PRESENT 0    // 0 = encoder todavía no montado (poner a 1 al montarlo)
+#endif
 #define ENCODER_PIN_A 3               // INT1
 #define ENCODER_PIN_B 21              // INT2
 #define ENCODER_BUTTON_PIN 20         // pulsador del encoder, sin interrupción, con antirrebote SW

@@ -77,7 +77,7 @@
 // de menos de ~280 px de alto, revisar aquí primero si las filas de la
 // cabecera se ven apretadas.
 // ---------------------------------------------------------------------
-#define HEADER_HEIGHT_RATIO 0.34f
+#define HEADER_HEIGHT_RATIO 0.38f
 
 // ---------------------------------------------------------------------
 // Panel de log: nº de líneas que se guardan en el buffer circular y

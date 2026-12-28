@@ -22,10 +22,17 @@
 
 #define TRACTION_BACKEND_DUMMY 0
 #define TRACTION_BACKEND_XPRESSNET 1
+#define TRACTION_BACKEND_CONFIGURABLE 2
 
 // ---------------------------------------------------------------------
 // >>> CAMBIAR AQUÍ para elegir backend <<<
 // ---------------------------------------------------------------------
+#ifndef TRACTION_BACKEND_SELECTED
 #define TRACTION_BACKEND_SELECTED TRACTION_BACKEND_DUMMY
+#endif
+#if TRACTION_BACKEND_SELECTED < 0 || TRACTION_BACKEND_SELECTED > 2
+#error Invalid traction backend profile
+#endif
+#define TRACTION_HAS_XPRESSNET (TRACTION_BACKEND_SELECTED != TRACTION_BACKEND_DUMMY)
 
 #endif // TRACTION_CONFIG_H

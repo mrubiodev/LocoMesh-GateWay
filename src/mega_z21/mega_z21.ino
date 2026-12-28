@@ -83,6 +83,7 @@
 #include <avr/wdt.h>
 #include <EEPROM.h>
 #include "protocol/z21_protocol.h"
+#include "traction/traction_boot_selector.h"
 #include "traction/traction_config.h"  // TRACTION_BACKEND_SELECTED — cambiar de backend SOLO aquí
 #include "traction/traction_types.h"   // LocoState/TrackState — formato compartido, ver AGENT.md
 #include "traction/traction_backend.h" // ITractionBackend — el núcleo Z21 SOLO conoce esta interfaz
@@ -100,11 +101,26 @@
 // El núcleo Z21 de este sketch habla SOLO con `traction` (ITractionBackend,
 // ver traction_backend.h) — de qué backend concreto se trate se decide en
 // traction_config.h y es invisible desde aquí en adelante.
-#if TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_XPRESSNET
-XpressNetTractionBackend traction;
+#if TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_CONFIGURABLE
+DummyTractionBackend dummyTraction;
+XpressNetTractionBackend xpressTraction;
+ITractionBackend *activeTraction = nullptr;
+TractionBootSelector bootSelector;
+TractionMode effectiveMode = TractionMode::Dummy;
+bool tractionReady = false;
+#elif TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_XPRESSNET
+XpressNetTractionBackend fixedTraction;
+ITractionBackend *activeTraction = &fixedTraction;
+constexpr TractionMode effectiveMode = TractionMode::XpressNet;
+constexpr bool tractionReady = true;
 #else
-DummyTractionBackend traction;
+DummyTractionBackend fixedTraction;
+ITractionBackend *activeTraction = &fixedTraction;
+constexpr TractionMode effectiveMode = TractionMode::Dummy;
+constexpr bool tractionReady = true;
 #endif
+ITractionBackend& traction() { return *activeTraction; }
+
 
 LocoState lastLocoState;
 bool hasLastLocoState = false;
@@ -416,7 +432,7 @@ void sendSyncAck() {
 }
 
 void handleNetInfo(const uint8_t *payload, uint8_t len) {
-  netInfoMode = (len > 0) ? payload[0] : NET_INFO_MODE_AP;
+  netInfoMode = (len >= 5 && (payload[0]==NET_INFO_MODE_AP || payload[0]==NET_INFO_MODE_STA)) ? payload[0] : 0xFF;
   netInfoIp = 0;
   netInfoGateway = 0;
   memset(netInfoMac, 0, sizeof(netInfoMac));
@@ -648,13 +664,13 @@ void handleGetBroadcastFlags() {
 }
 
 // ---------------------------------------------------------------------
-// Estado de vía: SIEMPRE viene de traction.getTrackState() (backend
+// Estado de vía: SIEMPRE viene de traction().getTrackState() (backend
 // activo, ver selector arriba), nunca de una variable propia del núcleo
 // Z21 — así LAN_X_GET_STATUS y LAN_SYSTEMSTATE_GETDATA responden de
 // forma coherente entre sí y con el backend real, sea cual sea.
 // ---------------------------------------------------------------------
 uint8_t buildCentralStateByte() {
-  TrackState ts = traction.getTrackState();
+  TrackState ts = traction().getTrackState();
   uint8_t s = 0;
   if (!ts.powerOn) s |= CS_TRACK_VOLTAGE_OFF;
   if (ts.emergencyStop) s |= CS_EMERGENCY_STOP;
@@ -677,13 +693,13 @@ void buildSystemStateData(uint8_t data[16]) {
   uint16_t supplyMv;
   uint16_t mainCurrentMa;
 
-#if TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_DUMMY
+if (effectiveMode == TractionMode::Dummy) {
   // Backend dummy: sin bus real detrás, así que no hay NINGÚN sensor de
   // corriente/voltaje/temperatura que leer. Se simula un pequeño jitter
   // "para que la app vea vía activa" y así poder probar la UI sin
   // hardware — ESTO ES A PROPÓSITO SOLO AQUÍ, ver el comentario de abajo
   // para el motivo de por qué NO se hace lo mismo con el backend real.
-  TrackState ts = traction.getTrackState();
+  TrackState ts = traction().getTrackState();
   uint16_t jitterSlow = (uint16_t)((millis() / 3000) % 5); // 0..4, cambia cada 3s
   temperature = 24 + (int16_t)jitterSlow;                  // 24..28 °C
   supplyMv = 18000 + (jitterSlow * 20);                     // 18000..18080 mV
@@ -692,7 +708,7 @@ void buildSystemStateData(uint8_t data[16]) {
     uint16_t jitterFast = (uint16_t)((millis() / 500) % 30);
     mainCurrentMa = 300 + jitterFast;
   }
-#else
+} else {
   // Backend XpressNet real: este Mega es un ESCLAVO en el bus (ver
   // traction_backend_xpressnet.h) — la corriente/voltaje/temperatura de
   // verdad las mide el booster de la MultiMaus, no nosotros, y la
@@ -704,12 +720,12 @@ void buildSystemStateData(uint8_t data[16]) {
   // ocultar un problema real o alarmar sin motivo). Se manda 0 con
   // honestidad hasta que exista algún sensor propio en este Mega (p.ej.
   // un ACS712 en la salida) que sí pueda leerse de verdad. buildCentral
-  // StateByte() de abajo ya consulta traction.getTrackState() por su
+  // StateByte() de abajo ya consulta traction().getTrackState() por su
   // cuenta, así que no hace falta duplicar la llamada aquí.
   temperature = 0;
   supplyMv = 0;
   mainCurrentMa = 0;
-#endif
+}
 
   data[0] = mainCurrentMa & 0xFF; data[1] = (mainCurrentMa >> 8) & 0xFF;
   data[2] = 0x00; data[3] = 0x00;
@@ -853,7 +869,7 @@ void broadcastProgrammingMode() {
 }
 
 void handleXSetTrackPowerOff() {
-  traction.setTrackPower(false);
+  traction().setTrackPower(false);
   broadcastTrackPowerOff();
 }
 
@@ -863,7 +879,7 @@ void handleXSetTrackPowerOn() {
   // activos — cada backend concreto de ITractionBackend::setTrackPower
   // replica esa misma regla (ver traction_backend_dummy.h /
   // traction_backend_xpressnet.cpp).
-  traction.setTrackPower(true);
+  traction().setTrackPower(true);
   broadcastTrackPowerOn();
 }
 
@@ -890,14 +906,14 @@ void sendCvNack() {
 
 // Único punto de entrada de TODOS los cambios que un backend asíncrono
 // (XpressNet) detecta viniendo del bus físico — registrado en setup()
-// vía traction.setChangeCallback(). Ver TractionChangeEvent en
+// vía traction().setChangeCallback(). Ver TractionChangeEvent en
 // traction_backend.h para el porqué de este mecanismo: antes de que
 // existiera, ningún cambio iniciado por la MultiMaus (u otro cliente
 // XpressNet) llegaba nunca a los clientes Z21 conectados por WiFi.
 void onTractionChange(const TractionChangeEvent &ev) {
   switch (ev.type) {
     case TractionEventType::LocoChanged: {
-      const LocoState *loco = traction.getLocoState(ev.address);
+      const LocoState *loco = traction().getLocoState(ev.address);
       if (loco != nullptr) {
         uint8_t adrMsbRaw = (uint8_t)((ev.address >> 8) & 0x3F);
         uint8_t adrLsb = (uint8_t)(ev.address & 0xFF);
@@ -912,7 +928,7 @@ void onTractionChange(const TractionChangeEvent &ev) {
       break;
     }
     case TractionEventType::TurnoutChanged: {
-      const AccessoryState *acc = traction.getTurnoutState(ev.address);
+      const AccessoryState *acc = traction().getTurnoutState(ev.address);
       if (acc != nullptr) {
         uint8_t adrMsb = (uint8_t)((ev.address >> 8) & 0xFF);
         uint8_t adrLsb = (uint8_t)(ev.address & 0xFF);
@@ -1001,8 +1017,8 @@ void handleXGetLocoInfo(const uint8_t *reqData, uint8_t reqLen) {
   // respuesta a la app se contesta YA con el último dato conocido — no
   // se puede hacer esperar a la app al tiempo de vuelta del bus físico,
   // ver traction_backend.h.
-  traction.requestLocoRefresh(addr);
-  const LocoState *loco = traction.getLocoState(addr);
+  traction().requestLocoRefresh(addr);
+  const LocoState *loco = traction().getLocoState(addr);
   if (loco != nullptr) {
     lastLocoState = *loco;
     hasLastLocoState = true;
@@ -1021,7 +1037,7 @@ void handleXSetLocoDriveOrFunction(const uint8_t *data, uint8_t dataLen) {
     if (db0 == 0x10) stepsCode = 0;       // 14 pasos
     else if (db0 == 0x12) stepsCode = 2;  // 28 pasos
     else stepsCode = 4;                   // 128 pasos (0x13 y variantes)
-    traction.setLocoDrive(addr, stepsCode, data[4]);
+    traction().setLocoDrive(addr, stepsCode, data[4]);
     // Confirmación visible en el log de pantalla — sin esto, un cambio de
     // velocidad/sentido solo se reflejaba en la fila "Loco#..." de la
     // cabecera (fácil de no notar), a diferencia de track power ON/OFF que
@@ -1034,26 +1050,26 @@ void handleXSetLocoDriveOrFunction(const uint8_t *data, uint8_t dataLen) {
     uint8_t index = data[4] & 0x3F;
     uint8_t type = (data[4] >> 6) & 0x03;
     if (type != 0b11) { // 0b11 = "no permitido" según el PDF
-      traction.setLocoFunction(addr, index, static_cast<FunctionOp>(type));
+      traction().setLocoFunction(addr, index, static_cast<FunctionOp>(type));
       static const char *kFuncOpLabel[3] = { "OFF", "ON", "TOGGLE" };
       displayLogf("Loco %u: F%u %s", (unsigned)addr, (unsigned)index,
                   kFuncOpLabel[type]);
     }
   } else if (db0 == 0x20 && dataLen >= 5) {
     // LAN_X_SET_LOCO_FUNCTION_GROUP grupo 1, F0-F4 (PDF 4.3.2)
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F0toF4, data[4]);
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F0toF4, data[4]);
     displayLogf("Loco %u: F0-F4 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   } else if (db0 == 0x21 && dataLen >= 5) {
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F5toF8, data[4]); // grupo 2
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F5toF8, data[4]); // grupo 2
     displayLogf("Loco %u: F5-F8 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   } else if (db0 == 0x22 && dataLen >= 5) {
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F9toF12, data[4]); // grupo 3
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F9toF12, data[4]); // grupo 3
     displayLogf("Loco %u: F9-F12 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   } else if (db0 == 0x23 && dataLen >= 5) {
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F13toF20, data[4]); // grupo 4
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F13toF20, data[4]); // grupo 4
     displayLogf("Loco %u: F13-F20 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   } else if (db0 == 0x28 && dataLen >= 5) {
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F21toF28, data[4]); // grupo 5
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F21toF28, data[4]); // grupo 5
     displayLogf("Loco %u: F21-F28 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   } else if (db0 == 0x29 && dataLen >= 5) {
     // Grupo 6 (F29-F36, PDF 4.3.2, ampliación Z21 FW V1.42). Con backend
@@ -1062,19 +1078,19 @@ void handleXSetLocoDriveOrFunction(const uint8_t *data, uint8_t dataLen) {
     // forma de mandarlo por esta librería/X-Bus clásico hacia la
     // MultiMaus. Se acepta y responde igual, coherente con el propio PDF
     // (remark D: incluso una Z21 real no confirma F32+ al cliente LAN).
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F29toF36, data[4]);
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F29toF36, data[4]);
     displayLogf("Loco %u: F29-F36 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   } else if (db0 == 0x2A && dataLen >= 5) {
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F37toF44, data[4]); // grupo 7
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F37toF44, data[4]); // grupo 7
     displayLogf("Loco %u: F37-F44 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   } else if (db0 == 0x2B && dataLen >= 5) {
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F45toF52, data[4]); // grupo 8
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F45toF52, data[4]); // grupo 8
     displayLogf("Loco %u: F45-F52 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   } else if (db0 == 0x50 && dataLen >= 5) {
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F53toF60, data[4]); // grupo 9
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F53toF60, data[4]); // grupo 9
     displayLogf("Loco %u: F53-F60 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   } else if (db0 == 0x51 && dataLen >= 5) {
-    traction.setLocoFunctionGroup(addr, FunctionGroup::F61toF68, data[4]); // grupo 10
+    traction().setLocoFunctionGroup(addr, FunctionGroup::F61toF68, data[4]); // grupo 10
     displayLogf("Loco %u: F61-F68 = 0x%02X", (unsigned)addr, (unsigned)data[4]);
   }
   // LAN_X_SET_LOCO_BINARY_STATE (PDF 4.3.3, XHeader 0xE5) sigue sin
@@ -1082,7 +1098,7 @@ void handleXSetLocoDriveOrFunction(const uint8_t *data, uint8_t dataLen) {
   // hace falta tocar esta función para él — haría falta un 'case' propio
   // en el dispatcher principal si se implementa más adelante.
 
-  const LocoState *updatedLoco = traction.getLocoState(addr);
+  const LocoState *updatedLoco = traction().getLocoState(addr);
   if (updatedLoco != nullptr) {
     lastLocoState = *updatedLoco;
     hasLastLocoState = true;
@@ -1108,13 +1124,13 @@ void handleXSetLocoEStop(const uint8_t *data, uint8_t dataLen) {
   // método nuevo a ITractionBackend, conservando el sentido de marcha y
   // el formato de pasos que ya tuviera la loco (el PDF no dice que el
   // E-Stop cambie ninguno de los dos).
-  const LocoState *before = traction.getLocoState(addr);
+  const LocoState *before = traction().getLocoState(addr);
   uint8_t stepsCode = (before != nullptr) ? before->stepsCode : 4; // 128 pasos por defecto
   uint8_t dirBit = (before != nullptr) ? (before->speedByte & 0x80) : 0x80; // adelante por defecto
-  traction.setLocoDrive(addr, stepsCode, dirBit | 0x01); // 0x01 = paso de velocidad E-Stop
+  traction().setLocoDrive(addr, stepsCode, dirBit | 0x01); // 0x01 = paso de velocidad E-Stop
   displayLogf("Loco %u: E-STOP", (unsigned)addr);
 
-  const LocoState *updated = traction.getLocoState(addr);
+  const LocoState *updated = traction().getLocoState(addr);
   if (updated != nullptr) {
     lastLocoState = *updated;
     hasLastLocoState = true;
@@ -1132,7 +1148,7 @@ void handleXPurgeLoco(const uint8_t *data, uint8_t dataLen) {
   // bytes en total (DataLen=0x09).
   if (dataLen < 4) return;
   uint16_t addr = ((uint16_t)(data[2] & 0x3F) << 8) | data[3];
-  traction.purgeLoco(addr);
+  traction().purgeLoco(addr);
   displayLogf("Loco %u: purgada", (unsigned)addr);
   // PDF: "There is no response to the caller and no notification to
   // other clients" — a diferencia de todos los demás handlers de este
@@ -1184,8 +1200,8 @@ void handleXGetTurnoutInfo(const uint8_t *data, uint8_t dataLen) {
   // que sí llevan las direcciones de loco (PDF 5.1: "Function address =
   // (FAdr_MSB << 8) + FAdr_LSB" — comparar con 4.4 para la diferencia).
   uint16_t addr = ((uint16_t)data[1] << 8) | data[2];
-  traction.requestTurnoutRefresh(addr);
-  const AccessoryState *acc = traction.getTurnoutState(addr);
+  traction().requestTurnoutRefresh(addr);
+  const AccessoryState *acc = traction().getTurnoutState(addr);
   sendTurnoutInfoResponse(data[1], data[2], acc);
 }
 
@@ -1201,7 +1217,7 @@ void handleXSetTurnout(const uint8_t *data, uint8_t dataLen) {
   // propósito: esta versión no implementa cola de accesorios, todo
   // comando se ejecuta de inmediato (comportamiento Q=0, compatible con
   // versiones anteriores del PDF).
-  traction.setTurnout(addr, output, activate);
+  traction().setTurnout(addr, output, activate);
   displayLogf("Accesorio %u: salida %u %s", (unsigned)addr,
               output ? 2 : 1, activate ? "ON" : "OFF");
   // PDF sección 5.2: "Reply from Z21: No standard answer, 5.3
@@ -1209,7 +1225,7 @@ void handleXSetTurnout(const uint8_t *data, uint8_t dataLen) {
   // distingue: respuesta directa al que mandó el comando (sendTurnoutInfoResponse)
   // + broadcast al resto de clientes suscritos vía BCFLAG_BASIC
   // (broadcastTurnoutInfo, ver handleSetBroadcastFlags).
-  const AccessoryState *acc = traction.getTurnoutState(addr);
+  const AccessoryState *acc = traction().getTurnoutState(addr);
   sendTurnoutInfoResponse(data[1], data[2], acc);
   broadcastTurnoutInfo(data[1], data[2], acc, currentReplyClientId);
 }
@@ -1254,8 +1270,8 @@ void handleXGetExtAccessoryInfo(const uint8_t *data, uint8_t dataLen) {
   // cual dice el PDF ("reserved for future extensions").
   if (dataLen < 3) return;
   uint16_t rawAddr = ((uint16_t)data[1] << 8) | data[2];
-  traction.requestExtAccessoryRefresh(rawAddr);
-  const ExtAccessoryState *ext = traction.getExtAccessoryState(rawAddr);
+  traction().requestExtAccessoryRefresh(rawAddr);
+  const ExtAccessoryState *ext = traction().getExtAccessoryState(rawAddr);
   sendExtAccessoryInfoResponse(data[1], data[2], ext);
 }
 
@@ -1268,13 +1284,13 @@ void handleXSetExtAccessory(const uint8_t *data, uint8_t dataLen) {
   // data[4] (DB3) es el byte reservado del PDF, siempre 0x00 hasta
   // nuevas versiones del protocolo — se ignora a propósito, igual que ya
   // se ignora el bit Q de LAN_X_SET_TURNOUT más arriba.
-  traction.setExtAccessory(rawAddr, state);
+  traction().setExtAccessory(rawAddr, state);
   displayLogf("Acc.ext %u: estado %u", (unsigned)rawAddr, (unsigned)state);
   // PDF sección 5.4: "No standard answer, or 5.6 LAN_X_EXT_ACCESSORY_INFO
   // to subscribed clients" — desde v0.11, igual que handleXSetTurnout:
   // respuesta directa al que mandó el comando + broadcast al resto de
   // suscritos.
-  const ExtAccessoryState *ext = traction.getExtAccessoryState(rawAddr);
+  const ExtAccessoryState *ext = traction().getExtAccessoryState(rawAddr);
   sendExtAccessoryInfoResponse(data[1], data[2], ext);
   broadcastExtAccessoryInfo(data[1], data[2], ext, currentReplyClientId);
 }
@@ -1289,7 +1305,7 @@ void handleXSetExtAccessory(const uint8_t *data, uint8_t dataLen) {
 // ::CvResult/CvNack -> onTractionChange() -> sendCvResult()/sendCvNack().
 //
 // OJO — orden importa aquí: pendingCvClientId se fija ANTES de llamar a
-// traction.cvRead()/cvWrite(), no después. Se confirmó (leyendo el código
+// traction().cvRead()/cvWrite(), no después. Se confirmó (leyendo el código
 // fuente real de Digital-MoBa/XpressNet, no solo su cabecera) que
 // writeCVMode() dispara notifyCVResult() de forma SÍNCRONA, dentro de la
 // misma llamada, sin esperar ninguna confirmación real del bus (ver punto
@@ -1305,7 +1321,7 @@ void handleXCvReadWrite(const uint8_t *data, uint8_t dataLen) {
   if (!isRead && !isWrite) return; // p.ej. LAN_X_MM_WRITE_BYTE (mismo XHeader 0x24, DB0=0xFF) — no implementado
   uint16_t cvAddress = ((uint16_t)data[2] << 8) | data[3]; // PDF: CV Address = (CVAdr_MSB<<8)+CVAdr_LSB, 0=CV1
   pendingCvClientId = currentReplyClientId; // ANTES de la llamada, ver comentario de arriba
-  bool accepted = isRead ? traction.cvRead(cvAddress) : traction.cvWrite(cvAddress, data[4]);
+  bool accepted = isRead ? traction().cvRead(cvAddress) : traction().cvWrite(cvAddress, data[4]);
   if (accepted) {
     displayLogf("CV %u: %s...", (unsigned)(cvAddress + 1), isRead ? "leyendo" : "escribiendo");
   } else {
@@ -1324,7 +1340,7 @@ void handleXCvReadWrite(const uint8_t *data, uint8_t dataLen) {
 }
 
 void handleXSetStop() {
-  traction.emergencyStopAll();
+  traction().emergencyStopAll();
   broadcastStopped();
 }
 
@@ -1497,6 +1513,11 @@ void updateStatusLed() {
 // duplicar ningún cálculo.
 DisplayStatusSnapshot buildDisplaySnapshot() {
   DisplayStatusSnapshot snap;
+  snap.netBadgeState=netBadge(synced,syncDegraded,netInfoMode,netInfoIp);
+  TrackState confirmed;
+  const bool known=tractionReady && traction().confirmedTrackState(confirmed);
+  snap.trackBadgeState=trackBadge(known,confirmed.powerOn,confirmed.emergencyStop,confirmed.shortCircuit,confirmed.serviceModeActive);
+  snap.modeBadgeState=modeBadge(tractionReady,effectiveMode==TractionMode::XpressNet);
   snap.fwVersionMajor = MEGA_FW_VERSION_MAJOR;
   snap.fwVersionMinor = MEGA_FW_VERSION_MINOR;
   snap.uptimeMs = millis();
@@ -1683,7 +1704,9 @@ void setup() {
   }
   DEBUG_SERIAL.println(F("Esperando frames del ESP8266 por Serial3..."));
 
+#if TRACTION_BACKEND_SELECTED != TRACTION_BACKEND_CONFIGURABLE
   LINK_SERIAL.begin(LINK_BAUD);
+#endif
 
   // Pantalla 3.5" TFT: estado del sistema + log de comunicación. Ver
   // AGENT.md ("Pantalla 3.5 TFT") y docs/Z21_EMULATOR_SPEC.md (sección
@@ -1697,19 +1720,10 @@ void setup() {
     displayLogF(F("!! Reinicio por WATCHDOG !!"));
   }
 
-  // Backend de tracción activo (ver selector al principio del sketch).
-  // El backend XpressNet inicializa aquí dentro su propio Serial1 (RS485)
-  // vía la librería externa — el dummy no toca ningún puerto físico.
-  traction.begin();
-  // Registra el callback de "cambios que vienen del bus" (ver
-  // TractionChangeEvent en traction_backend.h y onTractionChange() más
-  // abajo) — no-op para el backend dummy (nunca lo invoca, ver su
-  // implementación por defecto en ITractionBackend).
-  traction.setChangeCallback(onTractionChange);
-#if TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_XPRESSNET
-  displayLogF(F("Backend traccion: XpressNet"));
-#else
-  displayLogF(F("Backend traccion: DUMMY (sin bus)"));
+#if TRACTION_BACKEND_SELECTED != TRACTION_BACKEND_CONFIGURABLE
+  traction().begin();
+  traction().setChangeCallback(onTractionChange);
+  displayLogf("Backend: %s", tractionModeName(effectiveMode));
 #endif
 
   // TODO: SD del shield (log de sesión + base de datos de locomotoras) —
@@ -1738,12 +1752,63 @@ void setup() {
   displayLogF(F("Encoder: no montado (ver input_config.h)"));
 #endif
 
+#if TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_CONFIGURABLE
+  bootSelector.begin(millis(), readMode(EEPROM), ENCODER_HARDWARE_PRESENT != 0);
+  if (ENCODER_HARDWARE_PRESENT) {
+    displayLogf("Guardado: %s", tractionModeName(bootSelector.proposedMode()));
+    displayLogF(F("Config local: pulsar encoder en 5s"));
+  } else {
+    displayLogF(F("Sin encoder: modo DEMO obligado"));
+  }
+  displayLogF(F("Via: cortar externamente antes de configurar"));
+#endif
   wdt_enable(WATCHDOG_TIMEOUT); // si loop() se cuelga, reset automático
 }
+
+#if TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_CONFIGURABLE
+void pollBootMenu() {
+  using Stage=TractionBootSelector::Stage;
+  const auto before=bootSelector.stage();
+  const auto previous=bootSelector.proposedMode();
+  // No backend or link started. A physical stop cancels to DEMO; external
+  // track power cannot be guaranteed by this disconnected gateway.
+  if (emergencyStopTriggered && before!=Stage::AwaitReset && before!=Stage::SaveFailed) bootSelector.cancelToDummy();
+  long delta=0; bool pressed=false;
+  encoderPoll(delta,pressed);
+  bootSelector.poll(millis(),delta,pressed);
+  const auto stage=bootSelector.stage();
+  if(stage==Stage::Choosing && (stage!=before || previous!=bootSelector.proposedMode())) {
+    displayLogf("Elegir: %s", tractionModeName(bootSelector.proposedMode()));
+    displayLogF(F("Izq DEMO / der XpressNet; pulsar"));
+  } else if(stage==Stage::Confirming && stage!=before) {
+    displayLogF(F("Confirmar guardar: pulsar otra vez"));
+  } else if(stage==Stage::SavePending) {
+    const bool saved=saveMode(EEPROM,bootSelector.proposedMode());
+    bootSelector.completeSave(saved);
+    if(saved) {
+      displayLogf("Proximo arranque: %s", tractionModeName(bootSelector.proposedMode()));
+      displayLogF(F("Guardado: reinicio manual requerido"));
+    } else displayLogF(F("Error EEPROM: reiniciar sin operar"));
+  } else if(stage==Stage::Ready) {
+    effectiveMode=bootSelector.modeForBoot();
+    activeTraction=effectiveMode==TractionMode::XpressNet
+        ?static_cast<ITractionBackend*>(&xpressTraction):static_cast<ITractionBackend*>(&dummyTraction);
+    LINK_SERIAL.begin(LINK_BAUD);
+    traction().begin();
+    traction().setChangeCallback(onTractionChange);
+    tractionReady=true;
+    displayLogf("Backend activo: %s",tractionModeName(effectiveMode));
+  }
+}
+#endif
 
 void loop() {
   wdt_reset(); // "doy señales de vida" — si esto no se ejecuta en el
                // tiempo del timeout, el watchdog resetea el Mega solo
+
+#if TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_CONFIGURABLE
+  if(!tractionReady) { pollBootMenu(); return; }
+#endif
 
   // Parada de emergencia: lo PRIMERO que hace loop(), antes de tocar el
   // enlace con el ESP o la pantalla — ver el flag `volatile` y estopISR()
@@ -1755,12 +1820,12 @@ void loop() {
     noInterrupts();
     emergencyStopTriggered = false;
     interrupts();
-    handleXSetStop(); // ya hace traction.emergencyStopAll() + notifica LAN_X_BC_STOPPED + log
+    handleXSetStop(); // ya hace traction().emergencyStopAll() + notifica LAN_X_BC_STOPPED + log
     displayLogF(F("(disparada por boton fisico)"));
   }
 
   trackCycleTime();
-  traction.poll(); // no bloqueante: ver ITractionBackend::poll() en traction_backend.h
+  traction().poll(); // no bloqueante: ver ITractionBackend::poll() en traction_backend.h
   sendHeartbeatIfDue();
   updateStatusLed();
   // NOTA DE FUSIÓN (histórico): durante la depuración del bug de framing

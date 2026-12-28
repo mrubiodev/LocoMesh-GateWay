@@ -42,6 +42,8 @@ public:
     track_.emergencyStop = true;
   }
 
+  bool confirmedTrackState(TrackState& out) const override { out=track_; return true; }
+
   TrackState getTrackState() const override {
     return track_;
   }

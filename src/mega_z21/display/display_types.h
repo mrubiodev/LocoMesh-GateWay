@@ -30,6 +30,7 @@
 #define DISPLAY_TYPES_H
 
 #include <Arduino.h>
+#include "status_badges.h"
 
 // Foto del estado del firmware en un instante dado, tal y como la necesita
 // pintar la pantalla. mega_z21.ino la rellena cada vuelta de loop() a
@@ -37,6 +38,9 @@
 // mega_z21.ino) y se la pasa a displayTick().
 struct DisplayStatusSnapshot {
   // Identidad / firmware (ver MEGA_FW_VERSION_* en z21_protocol.h)
+  NetBadge netBadgeState;
+  TrackBadge trackBadgeState;
+  ModeBadge modeBadgeState;
   uint8_t fwVersionMajor;
   uint8_t fwVersionMinor;
   unsigned long uptimeMs;

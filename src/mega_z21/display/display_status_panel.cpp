@@ -32,7 +32,7 @@
 
 // Nº de filas totales de la cabecera: 1 de título (estática) + 4 de
 // estado (dinámicas, con redibujado selectivo).
-#define STATUS_ROW_COUNT 5
+#define STATUS_ROW_COUNT 6
 
 static DisplayRect g_headerRect;
 static int16_t g_rowH = 0;
@@ -52,7 +52,7 @@ static int16_t rowY(uint8_t rowIndex) {
 // Limpia y repinta el contenido de texto de una fila dinámica concreta
 // (rowIndex: 0..3, correspondiente a las filas 1..4 de la cabecera).
 static void drawDynamicRow(uint8_t rowIndex, const char *text, uint16_t color) {
-  int16_t y = rowY(rowIndex + 1); // +1 porque la fila 0 es el título estático
+  int16_t y = rowY(rowIndex + 2); // +1 porque la fila 0 es el título estático
   tft.fillRect(g_headerRect.x, y, g_headerRect.w, g_rowH, COLOR_BG);
   tft.setTextSize(HEADER_FIELD_TEXT_SIZE);
   tft.setTextColor(color);
@@ -87,6 +87,28 @@ static const char *locoDirectionLabel(bool forward) {
   return forward ? "FWD" : "REV";
 }
 
+// Only changed badges redraw. First row reserved entirely for three labelled
+// outlined chips; text and border carry state even without colour distinction.
+static uint8_t g_badges[3] = {255,255,255};
+static void drawBadge(uint8_t index,uint8_t value,const char* text,uint16_t color) {
+  if(g_badges[index]==value) return;
+  g_badges[index]=value;
+  const int16_t cell=(int16_t)(g_headerRect.w/3);
+  const int16_t x=g_headerRect.x+index*cell+2;
+  const int16_t y=g_headerRect.y+1;
+  const int16_t w=cell-4, h=g_rowH-2;
+  if(w<8 || h<8) return;
+  tft.fillRect(x,y,w,h,COLOR_BG);
+  tft.drawRect(x,y,w,h,color);
+  tft.setTextSize(1); tft.setTextColor(color);
+  tft.setCursor(x+(w-6*(int16_t)strlen(text))/2,y+(h-8)/2);
+  tft.print(text);
+}
+static void drawBadges(NetBadge net,TrackBadge track,ModeBadge mode) {
+  drawBadge(0,(uint8_t)net,badgeLabel(net),net==NetBadge::Wifi?COLOR_VALUE_OK:COLOR_VALUE_WARN);
+  drawBadge(1,(uint8_t)track,badgeLabel(track),track==TrackBadge::Run?COLOR_VALUE_OK:track==TrackBadge::Stop?COLOR_VALUE_BAD:COLOR_VALUE_WARN);
+  drawBadge(2,(uint8_t)mode,badgeLabel(mode),mode==ModeBadge::Unknown?COLOR_VALUE_WARN:COLOR_TITLE);
+}
 void displayStatusPanelInit(const DisplayLayout &layout) {
   g_headerRect = layout.header;
   g_rowH = g_headerRect.h / STATUS_ROW_COUNT;
@@ -102,11 +124,14 @@ void displayStatusPanelInit(const DisplayLayout &layout) {
   // selectivo como el resto de filas.
   tft.setTextSize(HEADER_TITLE_TEXT_SIZE);
   tft.setTextColor(COLOR_TITLE);
-  tft.setCursor(g_fieldTextX, g_headerRect.y + 2);
+  tft.setCursor(g_fieldTextX, rowY(1) + 1);
   tft.print(F("Z21 MEGA GATEWAY"));
+  g_badges[0]=g_badges[1]=g_badges[2]=255;
+  drawBadges(NetBadge::Unknown,TrackBadge::Unknown,ModeBadge::Unknown);
 }
 
 void displayStatusPanelUpdate(const DisplayStatusSnapshot &snap) {
+  drawBadges(snap.netBadgeState,snap.trackBadgeState,snap.modeBadgeState);
   char line[STATUS_ROW_MAXLEN + 1];
   uint16_t color;
 

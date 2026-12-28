@@ -12,7 +12,7 @@
 // traction_backend_xpressnet.h: si el backend seleccionado NO es este,
 // este .cpp entero debe compilar a "nada" — en particular, sin necesitar
 // la librería externa <XpressNet.h> instalada.
-#if TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_XPRESSNET
+#if TRACTION_HAS_XPRESSNET
 
 #include <XpressNet.h> // librería externa Digital-MoBa/XpressNet, instalar aparte (ver .h)
 
@@ -57,6 +57,7 @@ XpressNetTractionBackend::XpressNetTractionBackend() {}
 void XpressNetTractionBackend::begin() {
   g_activeXpressNetBackend = this;
   track_ = TrackState();
+  trackConfirmed_=false;
   // start(XAdr, XControl): en Mega/AVR (no ESP) la librería fuerza
   // Serial1 internamente (ver .h) — aquí solo se pasa la dirección
   // propia y el pin de control DE/RE del MAX485.
@@ -129,6 +130,7 @@ bool XpressNetTractionBackend::cvWrite(uint16_t cvAddress, uint8_t value) {
 }
 
 bool XpressNetTractionBackend::setTrackPower(bool on) {
+  trackConfirmed_=false;
   // setPower() de la librería espera csNormal/csTrackVoltageOff (ver
   // XpressNet.h, constantes csXxx) como valor a REPORTAR al bus, no un
   // simple booleano de encendido — csNormal = "todo va bien / vía
@@ -142,6 +144,7 @@ bool XpressNetTractionBackend::setTrackPower(bool on) {
 }
 
 void XpressNetTractionBackend::emergencyStopAll() {
+  trackConfirmed_=false;
   XpressNet.setHalt();
   track_.emergencyStop = true;
 }
@@ -332,6 +335,12 @@ void XpressNetTractionBackend::onXNetStatus(uint8_t ledState) {
                   // para no acoplar este backend a la pantalla).
 }
 
+bool XpressNetTractionBackend::confirmedTrackState(TrackState& out) const {
+  if(!trackConfirmed_ || millis()-lastConfirmedTrackMs_ > 30000UL) return false;
+  out=confirmedTrack_;
+  return true;
+}
+
 void XpressNetTractionBackend::onXNetPower(uint8_t state) {
   // state llega en formato csXxx (ver XpressNet.h): csTrackVoltageOff
   // tiene el bit correspondiente puesto si la vía está cortada.
@@ -340,6 +349,7 @@ void XpressNetTractionBackend::onXNetPower(uint8_t state) {
   track_.emergencyStop = (state & csEmergencyStop) != 0;
   track_.shortCircuit = (state & csShortCircuit) != 0;
   track_.serviceModeActive = (state & csServiceMode) != 0;
+  confirmedTrack_=track_; trackConfirmed_=true; lastConfirmedTrackMs_=millis();
 
   // PDF 2.7/2.8/2.9/2.10/2.14: TODOS estos broadcasts se disparan también
   // "si el estado fue cambiado por algún dispositivo de entrada

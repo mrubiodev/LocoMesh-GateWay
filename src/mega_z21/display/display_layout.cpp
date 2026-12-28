@@ -16,6 +16,8 @@ void displayLayoutCompute(DisplayLayout &out) {
   out.screenH = displayHeight();
 
   uint16_t headerH = (uint16_t)(out.screenH * HEADER_HEIGHT_RATIO);
+  // Six rows (chips, title, four details), minimum 20 px on supported TFTs.
+  if (out.screenH >= 160 && headerH < 120) headerH = 120;
 
   out.header  = { 0, 0, out.screenW, headerH };
   out.divider = { 0, (int16_t)headerH, out.screenW, 2 };

@@ -189,7 +189,7 @@
 // motivo detallado en traction_config.h: cada .cpp del sketch es una
 // unidad de compilación aparte, así que la guarda tiene que estar aquí,
 // no solo en el .ino).
-#if TRACTION_BACKEND_SELECTED == TRACTION_BACKEND_XPRESSNET
+#if TRACTION_HAS_XPRESSNET
 
 #include "traction_backend.h"
 #include "loco_state_store.h"
@@ -214,6 +214,7 @@ public:
   bool setTrackPower(bool on) override;
   void emergencyStopAll() override;
   TrackState getTrackState() const override;
+  bool confirmedTrackState(TrackState& out) const override;
 
   void setChangeCallback(TractionChangeCallback cb) override { changeCb_ = cb; }
 
@@ -260,6 +261,9 @@ public:
 
 private:
   TrackState track_;
+  TrackState confirmedTrack_;
+  bool trackConfirmed_=false;
+  unsigned long lastConfirmedTrackMs_=0;
   LocoStateStore locos_;
   AccessoryStateStore accessories_;
   ExtAccessoryStateStore extAccessories_;
